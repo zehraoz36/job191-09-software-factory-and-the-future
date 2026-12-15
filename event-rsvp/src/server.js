@@ -135,5 +135,14 @@ app.post('/events/:id/edit', (req, res) => {
 
 app.post('/events/:id/delete', (req, res) => { db.deleteEvent(req.params.id); res.redirect('/'); });
 
+app.use((err, req, res, next) => {
+  if (err instanceof db.StoreError) {
+    console.error(err.message);
+    return res.status(500).send(page('Error', '<div class="err"><strong>Data file is unreadable, nothing was changed.</strong><br>Please fix or restore the data file and try again.</div>'));
+  }
+  console.error(err);
+  res.status(500).send(page('Error', '<div class="err">Something went wrong.</div>'));
+});
+
 const port = process.env.PORT || 3000;
 app.listen(port, () => console.log(`Event RSVP running at http://localhost:${port}`));

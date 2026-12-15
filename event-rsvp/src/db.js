@@ -7,9 +7,22 @@ import crypto from 'node:crypto';
 const FILE = path.resolve(process.env.DATA_FILE || 'data/db.json');
 fs.mkdirSync(path.dirname(FILE), { recursive: true });
 
+export class StoreError extends Error {}
+
 function load() {
-  try { return JSON.parse(fs.readFileSync(FILE, 'utf8')); }
-  catch { return { events: [], rsvps: [] }; }
+  let raw;
+  try { raw = fs.readFileSync(FILE, 'utf8'); }
+  catch (e) {
+    if (e.code === 'ENOENT') return { events: [], rsvps: [] };
+    throw new StoreError('Data file is unreadable: ' + e.message);
+  }
+  try {
+    const d = JSON.parse(raw);
+    if (!d || !Array.isArray(d.events) || !Array.isArray(d.rsvps)) throw new Error('unexpected structure');
+    return d;
+  } catch (e) {
+    throw new StoreError('Data file is unreadable: ' + e.message);
+  }
 }
 function save(db) {
   const tmp = FILE + '.tmp';
