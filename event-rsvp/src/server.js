@@ -1,4 +1,5 @@
 import express from 'express';
+import { pathToFileURL } from 'node:url';
 import * as db from './db.js';
 
 const app = express();
@@ -6,6 +7,17 @@ app.use(express.urlencoded({ extended: false }));
 
 const esc = (s = '') => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+// <input type="datetime-local"> sends "YYYY-MM-DDTHH:MM". Accept only that shape and a
+// real calendar date (rejects "1", "hello 2020", "2026-02-30T10:00").
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
+export function isValidDateTime(s) {
+  const m = DATE_RE.exec(s);
+  if (!m) return false;
+  const [y, mo, d, h, mi] = m.slice(1).map(Number);
+  const dt = new Date(y, mo - 1, d, h, mi);
+  return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d && h < 24 && mi < 60;
+}
+const isPast = (ev) => new Date(ev.date).getTime() < Date.now();
 const fmt = (d) => new Date(d).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
 const css = `
@@ -36,11 +48,12 @@ function counter(ev, yes) {
   return `<div><span class="badge ${full ? 'full' : ''}">${yes} / ${ev.capacity} yes</span> ${full ? '<strong>Event full</strong>' : ''}<div class="bar"><i style="width:${pct}%"></i></div></div>`;
 }
 
-function validateEvent(b) {
+function validateEvent(b, { isNew = false } = {}) {
   const errors = [];
   const v = { title: (b.title || '').trim(), description: (b.description || '').trim(), date: (b.date || '').trim(), location: (b.location || '').trim(), capacity: (b.capacity || '').trim() };
   if (!v.title) errors.push('Title is required.');
-  if (!v.date || isNaN(new Date(v.date))) errors.push('A valid date and time is required.');
+  if (!isValidDateTime(v.date)) errors.push('A valid date and time is required (YYYY-MM-DDTHH:MM).');
+  else if (isNew && new Date(v.date).getTime() < Date.now()) errors.push('The event date must be in the future.');
   if (!v.location) errors.push('Location is required.');
   if (!/^\d+$/.test(v.capacity) || Number(v.capacity) < 1) errors.push('Capacity must be a whole number of at least 1.');
   return { errors, v };
@@ -58,15 +71,18 @@ function eventForm(action, v = {}, errors = [], submit = 'Save') {
 
 app.get('/', (req, res) => {
   const events = db.listEvents(); const counts = db.yesCounts();
-  const list = events.map((e) => `<div class="card"><h2><a href="/events/${e.id}">${esc(e.title)}</a></h2>
-<div class="muted">${esc(fmt(e.date))} &middot; ${esc(e.location)}</div>${counter(e, counts[e.id] || 0)}</div>`).join('');
-  res.send(page('Events', `<h1>Upcoming events</h1>${list || '<div class="card muted">No events yet. <a href="/events/new">Create one</a>.</div>'}`));
+  const card = (e) => `<div class="card"><h2><a href="/events/${e.id}">${esc(e.title)}</a></h2>
+<div class="muted">${esc(fmt(e.date))} &middot; ${esc(e.location)}</div>${counter(e, counts[e.id] || 0)}</div>`;
+  const upcoming = events.filter((e) => !isPast(e)).map(card).join('');
+  const past = events.filter(isPast).reverse().map(card).join('');
+  res.send(page('Events', `<h1>Upcoming events</h1>${upcoming || '<div class="card muted">No upcoming events. <a href="/events/new">Create one</a>.</div>'}
+${past ? `<h2 class="muted">Past events</h2>${past}` : ''}`));
 });
 
 app.get('/events/new', (req, res) => res.send(page('New event', `<h1>Create event</h1>${eventForm('/events', {}, [], 'Create event')}`)));
 
 app.post('/events', (req, res) => {
-  const { errors, v } = validateEvent(req.body);
+  const { errors, v } = validateEvent(req.body, { isNew: true });
   if (errors.length) return res.status(400).send(page('New event', `<h1>Create event</h1>${eventForm('/events', v, errors, 'Create event')}`));
   const ev = db.createEvent({ ...v, capacity: Number(v.capacity) });
   res.redirect(`/events/${ev.id}?msg=Event+created`);
@@ -84,13 +100,13 @@ function detail(ev, { errors = [], msg = '', values = {} } = {}) {
 <p style="white-space:pre-wrap">${esc(ev.description)}</p>${counter(ev, yes.length)}
 <div class="row"><a class="btn secondary" href="/events/${ev.id}/edit">Edit</a>
 <form class="inline" method="post" action="/events/${ev.id}/delete" onsubmit="return confirm('Delete this event and all its RSVPs?')"><button class="danger">Delete</button></form></div></div>
-<div class="card"><h3>RSVP</h3>${errBox(errors)}
+${isPast(ev) ? '<div class="card"><h3>RSVP</h3><div class="err">This event has already happened. RSVPs are closed.</div></div>' : `<div class="card"><h3>RSVP</h3>${errBox(errors)}
 ${full ? '<div class="err"><strong>Event full.</strong> New "yes" RSVPs are closed, but you can still RSVP "no".</div>' : ''}
 <form method="post" action="/events/${ev.id}/rsvp">
 <label>Name *</label><input name="name" value="${esc(values.name)}" required>
 <label>Email *</label><input type="email" name="email" value="${esc(values.email)}" required>
 <label>Will you attend?</label><select name="status"><option value="yes" ${values.status !== 'no' ? 'selected' : ''} ${full ? 'disabled' : ''}>Yes${full ? ' (full)' : ''}</option><option value="no" ${values.status === 'no' || full ? 'selected' : ''}>No</option></select>
-<p class="muted">RSVPing again with the same email updates your previous answer.</p><button>Submit RSVP</button></form></div>
+<p class="muted">RSVPing again with the same email updates your previous answer.</p><button>Submit RSVP</button></form></div>`}
 <div class="card"><h3>Attending (${yes.length})</h3>${names(yes)}<h3 style="margin-top:16px">Not attending (${no.length})</h3>${names(no)}</div>`);
 }
 
@@ -109,6 +125,7 @@ app.post('/events/:id/rsvp', (req, res) => {
   if (!values.email) errors.push('Email is required.');
   else if (!EMAIL.test(values.email)) errors.push('Please enter a valid email address.');
   if (!['yes', 'no'].includes(values.status)) errors.push('Please choose yes or no.');
+  if (isPast(ev)) errors.push('This event has already happened. RSVPs are closed.');
   if (errors.length) return res.status(400).send(detail(ev, { errors, values }));
   const r = db.upsertRsvp(ev.id, values);
   if (r.full) return res.status(409).send(detail(ev, { errors: ['Event full. Sorry, there are no spots left for a "yes" RSVP.'], values }));
@@ -144,5 +161,10 @@ app.use((err, req, res, next) => {
   res.status(500).send(page('Error', '<div class="err">Something went wrong.</div>'));
 });
 
-const port = process.env.PORT || 3000;
-app.listen(port, () => console.log(`Event RSVP running at http://localhost:${port}`));
+export default app;
+
+// Start the server only when run directly (`npm start`), not when imported by tests.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const port = process.env.PORT || 3000;
+  app.listen(port, () => console.log(`Event RSVP running at http://localhost:${port}`));
+}
